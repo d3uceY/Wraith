@@ -42,6 +42,10 @@ func TestToolsInfo(t *testing.T) {
 	if info.Platform.OS == "" || info.Server.Endpoint == "" || info.Guide == "" || info.Workdir == "" {
 		t.Fatalf("incomplete info: %+v", info)
 	}
+	if info.Limits.DefaultFileReadBytes == 0 || info.Limits.MaxFileReadBytes == 0 ||
+		info.Limits.DefaultInputIdleMS == 0 || info.Limits.MaxJobTimeoutMS == 0 {
+		t.Fatalf("missing limits: %+v", info.Limits)
+	}
 }
 
 func TestToolsExecAndValidation(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"github.com/d3uceY/Wraith/internal/terminal"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 )
 
 func newTestServer(t *testing.T, tweak func(*Config)) *Server {
@@ -93,7 +94,7 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	for _, tool := range listed.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"terminal_info", "terminal_exec", "terminal_open", "terminal_write", "terminal_read", "terminal_close", "terminal_list"} {
+	for _, want := range []string{"terminal_info", "terminal_exec", "file_read", "file_write", "job_start", "job_status", "job_list", "job_cancel", "terminal_open", "terminal_write", "terminal_read", "terminal_close", "terminal_list"} {
 		if !names[want] {
 			t.Fatalf("tool %q missing from %v", want, names)
 		}
@@ -122,6 +123,20 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	}
 	if out, _ := execMap["stdout"].(string); !strings.Contains(out, "wraith-e2e") {
 		t.Fatalf("stdout = %q", out)
+	}
+
+	textRes, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+		Name:      "terminal_exec",
+		Arguments: map[string]any{"command": "echo text-e2e", "format": "text"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if textRes.StructuredContent != nil {
+		t.Fatalf("format=text returned structured content: %#v", textRes.StructuredContent)
+	}
+	if !strings.Contains(textContent(textRes), "text-e2e") {
+		t.Fatalf("text result = %q", textContent(textRes))
 	}
 
 	openRes, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
@@ -180,6 +195,85 @@ func TestStreamableHTTPEndToEnd(t *testing.T) {
 	}
 	if s.Sessions() != 0 {
 		t.Fatalf("sessions after close = %d", s.Sessions())
+	}
+}
+
+func TestStreamableHTTPFilesAndJobs(t *testing.T) {
+	s := newTestServer(t, nil)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := newClient(t, ts.URL+"/mcp")
+	_ = ctx
+
+	path := filepath.Join(t.TempDir(), "e2e.txt")
+	res, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+		Name:      "file_write",
+		Arguments: map[string]any{"path": path, "content": "e2e-file"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeMap := structuredMap(t, res)
+	if written, _ := writeMap["bytes_written"].(float64); written != 8 {
+		t.Fatalf("bytes_written = %v", writeMap["bytes_written"])
+	}
+	res, err = c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+		Name:      "file_read",
+		Arguments: map[string]any{"path": path},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readMap := structuredMap(t, res)
+	if got, _ := readMap["text"].(string); got != "e2e-file" {
+		t.Fatalf("file text = %q", got)
+	}
+	if got, _ := readMap["encoding"].(string); got != "text" {
+		t.Fatalf("encoding = %q", got)
+	}
+
+	sh, command := testJobCommand()
+	res, err = c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+		Name:      "job_start",
+		Arguments: map[string]any{"command": command, "shell": sh},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobMap := structuredMap(t, res)
+	jobID := stringField(jobMap, "job_id")
+	if jobID == "" {
+		t.Fatalf("job id missing: %v", jobMap)
+	}
+	var status map[string]any
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		res, err = c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+			Name:      "job_status",
+			Arguments: map[string]any{"job_id": jobID, "wait_ms": 1000, "tail_lines": 5},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status = structuredMap(t, res)
+		if running, _ := status["running"].(bool); !running {
+			break
+		}
+	}
+	if running, _ := status["running"].(bool); running {
+		t.Fatalf("job did not finish: %v", status)
+	}
+	if tail, _ := status["stdout_tail"].(string); !strings.Contains(tail, "job-end") {
+		t.Fatalf("job tail = %q", tail)
+	}
+	if _, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{
+		Name:      "terminal_close",
+		Arguments: map[string]any{"session_id": jobID, "force": true},
+	}}); err != nil {
+		t.Fatal(err)
 	}
 }
 

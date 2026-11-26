@@ -110,7 +110,9 @@ func New(cfg Config) (*Server, error) {
 
 	instructions := `Wraith gives you a real terminal on the host machine.
 Call terminal_info once to learn the OS, architecture, default shell and working directory.
-For a single command use terminal_exec; it returns stdout, stderr and the exit code as separate fields.
+For a single command use terminal_exec; format=text returns plain output, output_file writes the complete stream to a host file, and script runs a multi-line body with no quoting layer.
+For long or non-blocking work use job_start, then job_status for a tail and job_cancel to stop it; a job id also works with terminal_read and terminal_close.
+Use file_read and file_write to move files between the wraith host and your own host.
 For interactive work use terminal_open, send input with terminal_write (newline=true submits a line), and collect output with terminal_read. Pass the returned stdout_cursor and stderr_cursor back on the next read so you only receive new bytes.
 Commands run with the same permissions as the user who started wraith. There is no sandbox: inspect before you delete, and prefer read-only commands when you are unsure.
 The transport is MCP streamable HTTP. There is no legacy SSE endpoint.`
@@ -128,7 +130,7 @@ The transport is MCP streamable HTTP. There is no legacy SSE endpoint.`
 		s.mcp,
 		mcpgo.WithEndpointPath(cfg.Path),
 		mcpgo.WithStateLess(cfg.StateLess),
-		mcpgo.WithMaxRequestBodyBytes(8<<20),
+		mcpgo.WithMaxRequestBodyBytes(16<<20),
 		mcpgo.WithSessionIdleTTL(30*time.Minute),
 		mcpgo.WithStreamableHTTPLogger(cfg.Logger),
 	)
@@ -258,8 +260,11 @@ func (s *Server) Addr() string {
 // AuthRequired reports whether the MCP endpoint requires a bearer token.
 func (s *Server) AuthRequired() bool { return s.cfg.Token != "" }
 
-// Sessions is the number of tracked terminal sessions.
-func (s *Server) Sessions() int { return s.manager.Count() }
+// Sessions is the number of tracked persistent terminal sessions.
+func (s *Server) Sessions() int { return s.manager.SessionCount() }
+
+// Jobs is the number of tracked background jobs.
+func (s *Server) Jobs() int { return s.manager.JobCount() }
 
 // Workdir is the default working directory for terminal sessions.
 func (s *Server) Workdir() string { return s.manager.Workdir() }
@@ -276,7 +281,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"name":          "wraith",
 		"version":       s.cfg.Version,
 		"uptime_ms":     s.Uptime().Milliseconds(),
-		"sessions":      s.manager.Count(),
+		"sessions":      s.manager.SessionCount(),
+		"jobs":          s.manager.JobCount(),
 		"auth_required": s.AuthRequired(),
 	})
 }
@@ -295,7 +301,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"path":          s.cfg.Path,
 		"auth_required": s.AuthRequired(),
 		"health":        "/healthz",
-		"tools":         []string{"terminal_info", "terminal_exec", "terminal_open", "terminal_write", "terminal_read", "terminal_close", "terminal_list"},
+		"tools":         []string{"terminal_info", "terminal_exec", "file_read", "file_write", "job_start", "job_status", "job_list", "job_cancel", "terminal_open", "terminal_write", "terminal_read", "terminal_close", "terminal_list"},
 	})
 }
 

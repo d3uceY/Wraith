@@ -30,10 +30,24 @@ const (
 	maxWriteTimeout      = 60000
 	defaultGraceMS       = 2000
 	maxGraceMS           = 30000
+
+	defaultInputIdleMS = 3000
+	maxInputIdleMS     = 120000
+
+	defaultTailLines = 20
+	maxTailLines     = 2000
+	defaultTailBytes = 8192
+	maxTailBytes     = 1 << 20
+	maxJobWaitMS     = 120000
+	maxJobTimeoutMS  = 24 * 60 * 60 * 1000
+
+	defaultFileReadBytes = 512 << 10
+	maxFileReadBytes     = 4 << 20
+	maxFileWriteBytes    = 8 << 20
 )
 
-// Tools is the terminal surface exposed to MCP clients. It deliberately has a
-// small vocabulary: inspect the host, run one command, or drive a persistent
+// Tools is the terminal surface exposed to MCP clients: inspect the host, run
+// one command or script, move files, run background jobs, or drive a persistent
 // session through stdin/stdout/stderr.
 type Tools struct {
 	manager *terminal.Manager
@@ -72,19 +86,96 @@ func (t *Tools) Register(s *mcpgo.MCPServer) {
 
 	s.AddTool(mcp.NewTool("terminal_exec",
 		mcp.WithToolTitle("Run one command"),
-		mcp.WithDescription("Run one command to completion in a shell and return its stdout, stderr and exit code as separate fields. Use this for ordinary build/test/git commands. For programs that need more input after starting (REPLs, prompts, long-running servers), use terminal_open and terminal_write instead. The default shell is terminal_info.shell. Set shell to \"none\" to execute command directly and pass args. Non-zero exits are not tool errors: read exit_code, stdout and stderr and decide what to do."),
-		mcp.WithString("command", mcp.Required(), mcp.Description("The command line to run. With a shell (the default) this is written exactly as a shell command, including pipes and redirection.")),
+		mcp.WithDescription("Run one command or one multi-line script to completion in a shell and return stdout, stderr and the exit code. Use script for bodies with quotes, $ or here-strings: it runs verbatim, with no quoting layer. format=text returns plain text instead of a JSON wrapper, and output_file streams the complete stdout to a file on the host. Set input_idle_ms to return early when the newest output looks like a prompt. A non-zero exit is a result, not a tool error."),
+		mcp.WithString("command", mcp.Description("The command line to run. With a shell (the default) it is written exactly as a shell command, including pipes and redirection. Mutually exclusive with script.")),
+		mcp.WithString("script", mcp.Description("A script body run verbatim with the chosen shell. Multi-line bodies, quotes, $ and here-strings need no escaping. The body is written to a temporary file and executed; shell=none is rejected. Mutually exclusive with command.")),
 		mcp.WithArray("args", mcp.WithStringItems(), mcp.Description("Arguments for command. Only valid when shell is \"none\".")),
 		mcp.WithString("shell", mcp.Description("Shell to use. auto uses the machine default, none executes command directly."), mcp.Enum("auto", "none", "pwsh", "powershell", "cmd", "bash", "zsh", "fish", "sh"), mcp.DefaultString("auto")),
 		mcp.WithString("cwd", mcp.Description("Working directory. Relative paths resolve against the server workdir; ~ is expanded.")),
 		mcp.WithArray("env", mcp.WithStringItems(), mcp.Description("Extra environment variables as KEY=VALUE entries, layered over the server environment.")),
 		mcp.WithString("stdin", mcp.Description("Optional text written to stdin before stdin is closed.")),
 		mcp.WithString("stdin_base64", mcp.Description("Optional base64-encoded bytes written to stdin. Mutually exclusive with stdin.")),
+		mcp.WithString("format", mcp.Description("json returns structured fields plus a short summary. text returns plain text: stdout as-is, with a trailer only for stderr, a failure or a prompt."), mcp.Enum("json", "text"), mcp.DefaultString("json")),
+		mcp.WithBoolean("echo_command", mcp.Description("json format only: include the command in the result. text never echoes it."), mcp.DefaultBool(true)),
+		mcp.WithString("output_file", mcp.Description("Write the complete stdout to this path on the host instead of returning it. Parent directories are created; the file is never truncated by max_output_bytes.")),
+		mcp.WithString("stderr_file", mcp.Description("Write the complete stderr to this path on the host instead of returning it.")),
+		mcp.WithInteger("input_idle_ms", mcp.Description("If the newest output looks like a prompt and nothing new arrives for this long, stop the process tree and return waiting_for_input. 0 disables."), mcp.DefaultNumber(defaultInputIdleMS), mcp.Min(0), mcp.Max(maxInputIdleMS)),
 		mcp.WithInteger("timeout_ms", mcp.Description("How long to let the command run before killing it."), mcp.DefaultNumber(defaultExecTimeoutMS), mcp.Min(1), mcp.Max(maxExecTimeoutMS)),
-		mcp.WithInteger("max_output_bytes", mcp.Description("Per-stream output budget. The middle is elided when a stream is larger."), mcp.DefaultNumber(defaultMaxOutput), mcp.Min(1024), mcp.Max(maxOutputRequest)),
+		mcp.WithInteger("max_output_bytes", mcp.Description("Per-stream in-memory output budget. The middle is elided when a stream is larger; output_file is unaffected."), mcp.DefaultNumber(defaultMaxOutput), mcp.Min(1024), mcp.Max(maxOutputRequest)),
 		mcp.WithDestructiveHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(true),
 	), t.handleExec)
+
+	s.AddTool(mcp.NewTool("file_read",
+		mcp.WithToolTitle("Read a file on the host"),
+		mcp.WithDescription("Read a file from the machine wraith runs on and return its bytes as UTF-8 text or base64. Use offset and max_bytes to page through large files: pass the returned next_offset back to continue. This is the way to move data between the wraith host and the agent host."),
+		mcp.WithString("path", mcp.Required(), mcp.Description("File path. Relative paths resolve against the server workdir; ~ is expanded.")),
+		mcp.WithInteger("offset", mcp.Description("Byte offset to start at. Normally the previous next_offset."), mcp.DefaultNumber(0), mcp.Min(0)),
+		mcp.WithInteger("max_bytes", mcp.Description("Maximum bytes to return."), mcp.DefaultNumber(defaultFileReadBytes), mcp.Min(1), mcp.Max(maxFileReadBytes)),
+		mcp.WithString("encoding", mcp.Description("auto returns text for valid UTF-8 without NUL bytes, otherwise base64. text rejects binary data. base64 always returns base64."), mcp.Enum("auto", "text", "base64"), mcp.DefaultString("auto")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	), t.handleFileRead)
+
+	s.AddTool(mcp.NewTool("file_write",
+		mcp.WithToolTitle("Write a file on the host"),
+		mcp.WithDescription("Write a file on the machine wraith runs on from text or base64. Parent directories are created unless create_dirs=false. Use append=true to add to an existing file instead of replacing it. Returns the number of bytes written and the final size."),
+		mcp.WithString("path", mcp.Required(), mcp.Description("File path. Relative paths resolve against the server workdir; ~ is expanded.")),
+		mcp.WithString("content", mcp.Description("Text content to write. Mutually exclusive with content_base64.")),
+		mcp.WithString("content_base64", mcp.Description("Base64 content to write. Mutually exclusive with content.")),
+		mcp.WithBoolean("append", mcp.Description("Append instead of truncating."), mcp.DefaultBool(false)),
+		mcp.WithBoolean("create_dirs", mcp.Description("Create missing parent directories."), mcp.DefaultBool(true)),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	), t.handleFileWrite)
+
+	s.AddTool(mcp.NewTool("job_start",
+		mcp.WithToolTitle("Start a background job"),
+		mcp.WithDescription("Start a command or multi-line script in the background and return a job id immediately. Use job_status for a tail, terminal_read with the job id as session_id for the full output, and job_cancel to stop it. Prefer this over terminal_exec for anything that can take longer than a minute or should not block the agent."),
+		mcp.WithString("command", mcp.Description("The command line to run. Mutually exclusive with script.")),
+		mcp.WithString("script", mcp.Description("A script body run verbatim with the chosen shell, with no quoting layer. Mutually exclusive with command.")),
+		mcp.WithArray("args", mcp.WithStringItems(), mcp.Description("Arguments for command. Only valid when shell is \"none\".")),
+		mcp.WithString("shell", mcp.Description("Shell to use. auto uses the machine default, none executes command directly."), mcp.Enum("auto", "none", "pwsh", "powershell", "cmd", "bash", "zsh", "fish", "sh"), mcp.DefaultString("auto")),
+		mcp.WithString("cwd", mcp.Description("Working directory. Relative paths resolve against the server workdir; ~ is expanded.")),
+		mcp.WithArray("env", mcp.WithStringItems(), mcp.Description("Extra environment variables as KEY=VALUE entries.")),
+		mcp.WithString("stdin", mcp.Description("Optional text written to stdin. stdin stays open unless close_stdin=true.")),
+		mcp.WithString("stdin_base64", mcp.Description("Optional base64-encoded stdin. Mutually exclusive with stdin.")),
+		mcp.WithBoolean("close_stdin", mcp.Description("Close stdin after writing the optional stdin."), mcp.DefaultBool(false)),
+		mcp.WithInteger("timeout_ms", mcp.Description("Stop the job after this long. 0 means no limit."), mcp.DefaultNumber(0), mcp.Min(0), mcp.Max(maxJobTimeoutMS)),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+	), t.handleJobStart)
+
+	s.AddTool(mcp.NewTool("job_status",
+		mcp.WithToolTitle("Check a background job"),
+		mcp.WithDescription("Report whether a job is running, its exit code, duration and the last lines of stdout and stderr. Set wait_ms to block until the job exits or the wait expires. waiting_for_input is true when the newest output looks like a prompt and the job has been quiet; the prompt text is returned too."),
+		mcp.WithString("job_id", mcp.Required(), mcp.Description("Job returned by job_start.")),
+		mcp.WithInteger("tail_lines", mcp.Description("Lines of stdout and stderr to return. 0 omits the tails."), mcp.DefaultNumber(defaultTailLines), mcp.Min(0), mcp.Max(maxTailLines)),
+		mcp.WithInteger("max_bytes", mcp.Description("Maximum bytes read per stream for the tail."), mcp.DefaultNumber(defaultTailBytes), mcp.Min(1), mcp.Max(maxTailBytes)),
+		mcp.WithInteger("input_idle_ms", mcp.Description("How long the newest output must be quiet before a prompt line counts as waiting for input. 0 disables the check."), mcp.DefaultNumber(defaultInputIdleMS), mcp.Min(0), mcp.Max(maxInputIdleMS)),
+		mcp.WithInteger("wait_ms", mcp.Description("Wait up to this long for the job to exit."), mcp.DefaultNumber(0), mcp.Min(0), mcp.Max(maxJobWaitMS)),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	), t.handleJobStatus)
+
+	s.AddTool(mcp.NewTool("job_list",
+		mcp.WithToolTitle("List background jobs"),
+		mcp.WithDescription("List every background job with its id, command, working directory, running state, exit code and output byte counts. Finished jobs stay listed until terminal_close removes them."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	), t.handleJobList)
+
+	s.AddTool(mcp.NewTool("job_cancel",
+		mcp.WithToolTitle("Stop a background job"),
+		mcp.WithDescription("Stop a job and its process tree. The job stays readable afterwards (status, exit code, tail) until terminal_close removes it, so read the final output before closing."),
+		mcp.WithString("job_id", mcp.Required(), mcp.Description("Job to stop.")),
+		mcp.WithBoolean("force", mcp.Description("Kill immediately instead of asking the process to stop."), mcp.DefaultBool(false)),
+		mcp.WithInteger("grace_ms", mcp.Description("How long to wait for a graceful stop before killing."), mcp.DefaultNumber(defaultGraceMS), mcp.Min(0), mcp.Max(maxGraceMS)),
+		mcp.WithDestructiveHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	), t.handleJobCancel)
 
 	s.AddTool(mcp.NewTool("terminal_open",
 		mcp.WithToolTitle("Open a persistent terminal"),
@@ -136,7 +227,7 @@ func (t *Tools) Register(s *mcpgo.MCPServer) {
 
 	s.AddTool(mcp.NewTool("terminal_list",
 		mcp.WithToolTitle("List sessions"),
-		mcp.WithDescription("List persistent sessions with their ids, commands, working directories, running state, exit codes and current stream cursors. Exited sessions remain listed until terminal_close removes them."),
+		mcp.WithDescription("List persistent sessions and background jobs with their ids, kinds, commands, working directories, running state, exit codes and current stream cursors. Exited sessions and finished jobs remain listed until terminal_close removes them."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(false),
@@ -153,13 +244,20 @@ type serverInfo struct {
 }
 
 type limitsInfo struct {
-	MaxSessions       int   `json:"max_sessions"`
-	StreamBufferBytes int   `json:"stream_buffer_bytes"`
-	ExecTimeoutMS     int64 `json:"default_exec_timeout_ms"`
-	MaxExecTimeoutMS  int64 `json:"max_exec_timeout_ms"`
-	DefaultReadWaitMS int64 `json:"default_read_wait_ms"`
-	MaxReadWaitMS     int64 `json:"max_read_wait_ms"`
-	MaxOutputBytes    int   `json:"max_output_bytes"`
+	MaxSessions          int   `json:"max_sessions"`
+	StreamBufferBytes    int   `json:"stream_buffer_bytes"`
+	ExecTimeoutMS        int64 `json:"default_exec_timeout_ms"`
+	MaxExecTimeoutMS     int64 `json:"max_exec_timeout_ms"`
+	DefaultReadWaitMS    int64 `json:"default_read_wait_ms"`
+	MaxReadWaitMS        int64 `json:"max_read_wait_ms"`
+	MaxOutputBytes       int   `json:"max_output_bytes"`
+	DefaultInputIdleMS   int64 `json:"default_input_idle_ms"`
+	MaxInputIdleMS       int64 `json:"max_input_idle_ms"`
+	MaxJobWaitMS         int64 `json:"max_job_wait_ms"`
+	MaxJobTimeoutMS      int64 `json:"max_job_timeout_ms"`
+	DefaultFileReadBytes int   `json:"default_file_read_bytes"`
+	MaxFileReadBytes     int   `json:"max_file_read_bytes"`
+	MaxFileWriteBytes    int   `json:"max_file_write_bytes"`
 }
 
 type infoResult struct {
@@ -167,6 +265,7 @@ type infoResult struct {
 	Platform platform.Info `json:"platform"`
 	Limits   limitsInfo    `json:"limits"`
 	Sessions int           `json:"sessions"`
+	Jobs     int           `json:"jobs"`
 	Workdir  string        `json:"workdir"`
 	Guide    string        `json:"guide"`
 }
@@ -185,114 +284,30 @@ func (t *Tools) handleInfo(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		},
 		Platform: p,
 		Limits: limitsInfo{
-			MaxSessions:       cfg.MaxSessions,
-			StreamBufferBytes: cfg.BufferBytes,
-			ExecTimeoutMS:     cfg.ExecTimeout.Milliseconds(),
-			MaxExecTimeoutMS:  maxExecTimeoutMS,
-			DefaultReadWaitMS: defaultReadWaitMS,
-			MaxReadWaitMS:     maxReadWaitMS,
-			MaxOutputBytes:    maxOutputRequest,
+			MaxSessions:          cfg.MaxSessions,
+			StreamBufferBytes:    cfg.BufferBytes,
+			ExecTimeoutMS:        cfg.ExecTimeout.Milliseconds(),
+			MaxExecTimeoutMS:     maxExecTimeoutMS,
+			DefaultReadWaitMS:    defaultReadWaitMS,
+			MaxReadWaitMS:        maxReadWaitMS,
+			MaxOutputBytes:       maxOutputRequest,
+			DefaultInputIdleMS:   defaultInputIdleMS,
+			MaxInputIdleMS:       maxInputIdleMS,
+			MaxJobWaitMS:         maxJobWaitMS,
+			MaxJobTimeoutMS:      maxJobTimeoutMS,
+			DefaultFileReadBytes: defaultFileReadBytes,
+			MaxFileReadBytes:     maxFileReadBytes,
+			MaxFileWriteBytes:    maxFileWriteBytes,
 		},
-		Sessions: t.manager.Count(),
+		Sessions: t.manager.SessionCount(),
+		Jobs:     t.manager.JobCount(),
 		Workdir:  cfg.Workdir,
-		Guide: "Use terminal_exec for one-shot commands. For interactive work use terminal_open, then terminal_write (newline=true submits a line), then terminal_read with the returned cursors. stdout and stderr are separate streams. Commands run as " +
+		Guide: "Use terminal_exec for one-shot commands; format=text returns plain output and output_file writes the full stream to a host file. Use file_read and file_write to move files between hosts. For long work use job_start, then job_status or job_cancel; a job id also works with terminal_read and terminal_close. For interactive work use terminal_open, then terminal_write (newline=true submits a line), then terminal_read with the returned cursors. stdout and stderr are separate streams. Commands run as " +
 			p.User + " in " + cfg.Workdir + ".",
 	}
-	text := fmt.Sprintf("wraith %s on %s (%s/%s)\nshell: %s (%s)\nworkdir: %s\nendpoint: %s\nsessions: %d/%d\n\n%s",
-		t.version, p.Name, p.OS, p.Arch, p.Shell.Kind, p.Shell.Path, cfg.Workdir, res.Server.Endpoint, res.Sessions, cfg.MaxSessions, res.Guide)
+	text := fmt.Sprintf("wraith %s on %s (%s/%s)\nshell: %s (%s)\nworkdir: %s\nendpoint: %s\nsessions: %d/%d · jobs: %d\n\n%s",
+		t.version, p.Name, p.OS, p.Arch, p.Shell.Kind, p.Shell.Path, cfg.Workdir, res.Server.Endpoint, res.Sessions, cfg.MaxSessions, res.Jobs, res.Guide)
 	return mcp.NewToolResultStructured(res, text), nil
-}
-
-type execResult struct {
-	Command         string `json:"command"`
-	Shell           string `json:"shell"`
-	Cwd             string `json:"cwd"`
-	ExitCode        *int   `json:"exit_code"`
-	TimedOut        bool   `json:"timed_out"`
-	Canceled        bool   `json:"canceled"`
-	DurationMS      int64  `json:"duration_ms"`
-	Stdout          string `json:"stdout"`
-	StdoutBase64    string `json:"stdout_base64,omitempty"`
-	StdoutEncoding  string `json:"stdout_encoding"`
-	StdoutBytes     int64  `json:"stdout_total_bytes"`
-	StdoutTruncated bool   `json:"stdout_truncated"`
-	Stderr          string `json:"stderr"`
-	StderrBase64    string `json:"stderr_base64,omitempty"`
-	StderrEncoding  string `json:"stderr_encoding"`
-	StderrBytes     int64  `json:"stderr_total_bytes"`
-	StderrTruncated bool   `json:"stderr_truncated"`
-}
-
-func (t *Tools) handleExec(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	command, errRes := requireString(req, "command")
-	if errRes != nil {
-		return errRes, nil
-	}
-	stdin, err := decodeInput(req, "stdin", "stdin_base64")
-	if errRes := inputError(err); errRes != nil {
-		return errRes, nil
-	}
-	timeout := req.GetInt("timeout_ms", defaultExecTimeoutMS)
-	if timeout < 1 {
-		timeout = 1
-	}
-	if timeout > maxExecTimeoutMS {
-		timeout = maxExecTimeoutMS
-	}
-	maxOut := req.GetInt("max_output_bytes", defaultMaxOutput)
-	if maxOut < 1024 {
-		maxOut = 1024
-	}
-	if maxOut > maxOutputRequest {
-		maxOut = maxOutputRequest
-	}
-
-	res, err := t.manager.Exec(ctx, terminal.ExecOptions{
-		Command:   command,
-		Args:      req.GetStringSlice("args", nil),
-		Shell:     req.GetString("shell", "auto"),
-		Cwd:       req.GetString("cwd", ""),
-		Env:       req.GetStringSlice("env", nil),
-		Stdin:     stdin,
-		Timeout:   time.Duration(timeout) * time.Millisecond,
-		MaxOutput: maxOut,
-	})
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	if res.Canceled {
-		return mcp.NewToolResultError("command canceled because the server is shutting down"), nil
-	}
-	out := execResult{
-		Command:         res.Command,
-		Shell:           res.Shell,
-		Cwd:             res.Cwd,
-		ExitCode:        res.ExitCode,
-		TimedOut:        res.TimedOut,
-		Canceled:        res.Canceled,
-		DurationMS:      res.Duration.Milliseconds(),
-		StdoutEncoding:  "utf8",
-		StdoutBytes:     res.StdoutTotal,
-		StdoutTruncated: res.StdoutTruncated,
-		StderrEncoding:  "utf8",
-		StderrBytes:     res.StderrTotal,
-		StderrTruncated: res.StderrTruncated,
-	}
-	out.Stdout, out.StdoutBase64, out.StdoutEncoding = encodeBytes(res.Stdout)
-	out.Stderr, out.StderrBase64, out.StderrEncoding = encodeBytes(res.Stderr)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "$ %s\n", res.Command)
-	if res.TimedOut {
-		fmt.Fprintf(&b, "timed out after %dms\n", res.Duration.Milliseconds())
-	} else {
-		fmt.Fprintf(&b, "exit %d · %dms\n", exitValue(res.ExitCode), res.Duration.Milliseconds())
-	}
-	b.WriteString("\nstdout:\n")
-	writeSection(&b, out.Stdout, out.StdoutBase64, res.StdoutTruncated)
-	b.WriteString("\nstderr:\n")
-	writeSection(&b, out.Stderr, out.StderrBase64, res.StderrTruncated)
-	return mcp.NewToolResultStructured(out, b.String()), nil
 }
 
 type openResult struct {
@@ -474,7 +489,7 @@ func (t *Tools) handleList(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 	}
 	var b strings.Builder
 	for _, s := range sessions {
-		fmt.Fprintf(&b, "%s · %s · pid %d · running=%v · exit=%s · cwd=%s\n", s.ID, s.Command, s.PID, s.Running, exitText(s.ExitCode), s.Dir)
+		fmt.Fprintf(&b, "%s · %s · %s · pid %d · running=%v · exit=%s · cwd=%s\n", s.ID, s.Kind, s.Command, s.PID, s.Running, exitText(s.ExitCode), s.Dir)
 	}
 	return mcp.NewToolResultStructured(out, b.String()), nil
 }

@@ -21,6 +21,7 @@ type Options struct {
 	Workdir      string
 	Auth         bool
 	SessionCount func() int
+	JobCount     func() int
 	OnQuit       func()
 	OnReady      func()
 	// Stop asks the tray to remove itself when the server is shutting down.
@@ -37,6 +38,7 @@ func Run(opts Options) error {
 
 	noop := func() {}
 	sessions := menuItem{}
+	jobs := menuItem{}
 	menu := systray.NewMenu()
 	menu.Add(fmt.Sprintf("Wraith %s", opts.Version), noop).SetDisabled(true)
 	menu.Add(truncate("MCP: "+opts.Endpoint, 72), noop).SetDisabled(true)
@@ -46,9 +48,21 @@ func Run(opts Options) error {
 	}
 	menu.Add("Auth: "+auth, noop).SetDisabled(true)
 	menu.Add("Workdir: "+truncate(opts.Workdir, 60), noop).SetDisabled(true)
-	sessions.item = menu.Add("Sessions: 0", noop)
+	initial := 0
+	if opts.SessionCount != nil {
+		initial = opts.SessionCount()
+	}
+	initialJobs := 0
+	if opts.JobCount != nil {
+		initialJobs = opts.JobCount()
+	}
+	sessions.item = menu.Add(fmt.Sprintf("Sessions: %d", initial), noop)
 	if sessions.item != nil {
 		sessions.item.SetDisabled(true)
+	}
+	jobs.item = menu.Add(fmt.Sprintf("Jobs: %d", initialJobs), noop)
+	if jobs.item != nil {
+		jobs.item.SetDisabled(true)
 	}
 	menu.AddSeparator()
 	menu.Add("Copy MCP endpoint", func() {
@@ -78,8 +92,8 @@ func Run(opts Options) error {
 	}
 	menu.Add("Quit Wraith", quit)
 
-	t.SetTooltip(fmt.Sprintf("Wraith %s — %s", opts.Version, opts.Endpoint)).
-		SetMenu(menu)
+	tooltip := tooltipText(opts.Version, opts.Endpoint, initial, initialJobs)
+	t.SetTooltip(tooltip).SetMenu(menu)
 	t.OnClick(func() {
 		go func() { _ = openURL(opts.StatusURL) }()
 	})
@@ -100,17 +114,40 @@ func Run(opts Options) error {
 		}()
 	}
 
-	if opts.SessionCount != nil {
+	if opts.SessionCount != nil || opts.JobCount != nil {
 		go func() {
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
+			sessionLabel := fmt.Sprintf("Sessions: %d", initial)
+			jobLabel := fmt.Sprintf("Jobs: %d", initialJobs)
 			for {
 				select {
 				case <-stopWatch:
 					return
 				case <-ticker.C:
-					if sessions.item != nil {
-						sessions.item.SetLabel(fmt.Sprintf("Sessions: %d", opts.SessionCount()))
+					count := initial
+					if opts.SessionCount != nil {
+						count = opts.SessionCount()
+					}
+					if next := fmt.Sprintf("Sessions: %d", count); next != sessionLabel {
+						if sessions.item != nil {
+							sessions.item.SetLabel(next)
+						}
+						sessionLabel = next
+					}
+					jobCount := initialJobs
+					if opts.JobCount != nil {
+						jobCount = opts.JobCount()
+					}
+					if next := fmt.Sprintf("Jobs: %d", jobCount); next != jobLabel {
+						if jobs.item != nil {
+							jobs.item.SetLabel(next)
+						}
+						jobLabel = next
+					}
+					if next := tooltipText(opts.Version, opts.Endpoint, count, jobCount); next != tooltip {
+						t.SetTooltip(next)
+						tooltip = next
 					}
 				}
 			}
@@ -124,14 +161,48 @@ type menuItem struct {
 	item *systray.MenuItem
 }
 
+// maxTooltipRunes stays under the 127 UTF-16 units Windows keeps for szTip.
+const maxTooltipRunes = 120
+
+// tooltipText is the hover label. It is never empty, so hovering the icon
+// always says what the process is and how many terminals it is serving.
+func tooltipText(version, endpoint string, sessions, jobs int) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "dev"
+	}
+	count := fmt.Sprintf("%d sessions", sessions)
+	if sessions == 1 {
+		count = "1 session"
+	}
+	if jobs > 0 {
+		if jobs == 1 {
+			count += " · 1 job"
+		} else {
+			count += fmt.Sprintf(" · %d jobs", jobs)
+		}
+	}
+	ep := strings.TrimSpace(endpoint)
+	switch {
+	case ep == "":
+		ep = "no endpoint"
+	default:
+		ep = strings.TrimPrefix(ep, "http://")
+		ep = strings.TrimPrefix(ep, "https://")
+		ep = strings.TrimSuffix(ep, "/")
+	}
+	return truncate(fmt.Sprintf("Wraith %s — %s — %s", v, count, ep), maxTooltipRunes)
+}
+
 func truncate(s string, max int) string {
-	if len(s) <= max {
+	r := []rune(s)
+	if len(r) <= max {
 		return s
 	}
 	if max <= 3 {
-		return s[:max]
+		return string(r[:max])
 	}
-	return s[:max-3] + "..."
+	return string(r[:max-3]) + "..."
 }
 
 func openURL(url string) error {

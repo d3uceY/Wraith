@@ -2,8 +2,10 @@ module github.com/d3uceY/Wraith
 
 go 1.25.5
 
+// github.com/gogpu/systray is pinned to the commit that sets NIF_SHOWTIP.
+// Without it Windows shows an empty tray tooltip under NOTIFYICON_VERSION_4.
 require (
-	github.com/gogpu/systray v0.3.0
+	github.com/gogpu/systray v0.3.1-0.20261111100848-732654fe9ab6
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sys v0.47.0
 )

@@ -155,6 +155,7 @@ func serveWithTray(ctx context.Context, stop func(), srv *mcpserver.Server, opts
 			Workdir:      srv.Workdir(),
 			Auth:         srv.AuthRequired(),
 			SessionCount: srv.Sessions,
+			JobCount:     srv.Jobs,
 			OnQuit:       stop,
 			OnReady: func() {
 				fmt.Fprintln(out, "Tray icon ready.")

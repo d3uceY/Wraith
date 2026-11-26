@@ -1,0 +1,25 @@
+# Build output
+/wraith
+/wraith.exe
+/bin/
+/dist/
+*.test
+
+# Test and coverage output
+*.out
+coverage.*
+
+# Local runtime noise
+*.log
+serve-smoke.*
+tray-smoke.*
+
+# npm
+npm/node_modules/
+npm/vendor/
+
+# Editor and OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

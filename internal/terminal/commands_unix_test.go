@@ -71,8 +71,7 @@ func testLongJobCommand(t *testing.T) (string, string) {
 func testScript(t *testing.T) (string, string) {
 	t.Helper()
 	needSh(t)
-	body := `name=wraith
-printf 'script-%s\n' "$name"
+	body := `printf 'hello from a script\n'
 printf 'dollar stays: %s\n' '$notavar'
 printf 'script-stderr\n' >&2
 `

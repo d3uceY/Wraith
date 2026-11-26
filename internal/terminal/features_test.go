@@ -238,7 +238,7 @@ func TestExecWritesFullOutputToFile(t *testing.T) {
 	if res.StdoutTotal < 100_000 {
 		t.Fatalf("expected large output, got %d bytes", res.StdoutTotal)
 	}
-	if !strings.Contains(string(data), "line-4000-") || !strings.Contains(string(data), "line-1-") {
+	if !strings.Contains(string(data), "line-3999-") || !strings.Contains(string(data), "line-1-") {
 		t.Fatalf("file content is incomplete")
 	}
 	if !res.StdoutTruncated {

@@ -1,0 +1,51 @@
+{
+  "name": "@deuce/wraith",
+  "version": "0.1.0",
+  "description": "A terminal for AI agents, served over MCP streamable HTTP.",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "terminal",
+    "shell",
+    "agent",
+    "cli",
+    "go",
+    "streamable-http"
+  ],
+  "homepage": "https://github.com/d3uceY/Wraith#readme",
+  "bugs": {
+    "url": "https://github.com/d3uceY/Wraith/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d3uceY/Wraith.git"
+  },
+  "license": "MIT",
+  "author": "d3uceY <onyekwelujesse1234@gmail.com>",
+  "bin": {
+    "wraith": "bin/wraith.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "install.js"
+  ],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,80 @@
+# GoReleaser configuration for Wraith.
+# Docs: https://goreleaser.com
+project_name: wraith
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: wraith
+    main: .
+    binary: wraith
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/d3uceY/Wraith/internal/version.Version={{ .Version }}
+      - -X github.com/d3uceY/Wraith/internal/version.Commit={{ .Commit }}
+      - -X github.com/d3uceY/Wraith/internal/version.Date={{ .Date }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+homebrew_casks:
+  - name: wraith
+    binaries:
+      - wraith
+    homepage: "https://github.com/d3uceY/Wraith"
+    description: "A terminal for AI agents, served over MCP streamable HTTP"
+    commit_author:
+      name: d3uceY
+      email: onyekwelujesse1234@gmail.com
+    repository:
+      owner: d3uceY
+      name: wraith-homebrew-cask
+      branch: main
+    caveats: |
+      Start the server with:
+        wraith serve
+      The MCP endpoint is http://127.0.0.1:7799/mcp by default.
+      For a tray icon, run:
+        wraith tray
+
+release:
+  footer: >-
+
+    ---
+    Released by [d3uceY](https://github.com/d3uceY).

@@ -2,9 +2,10 @@
 
 # Wraith
 
-A terminal for AI agents. Gives the ai agent access to the CLI. Can perform stdin ops and read stdout and stderr. MCP streamable HTTP
+A terminal for AI agents: commands, scripts, files and background jobs over
+MCP streamable HTTP, with separate stdout/stderr.
 
-Separate stdout and stderr, persistent shells, absolute read cursors, and an
+Plain-text or JSON results, persistent shells, absolute read cursors, and an
 optional tray. Windows, macOS and Linux.
 
 ## Install
@@ -77,17 +78,38 @@ Omit `headers` when no token is set. Health: `GET /healthz`.
 | Tool | Does |
 | --- | --- |
 | `terminal_info` | OS, arch, host, shells, workdir, limits. |
-| `terminal_exec` | One command; returns stdout, stderr, exit code. |
+| `terminal_exec` | One command or script; stdout, stderr, exit code. |
+| `file_read` | Host file as text or base64, paged. |
+| `file_write` | Host file from text or base64. |
+| `job_start` | Background command; returns a job id. |
+| `job_status` | Running state, exit code, last lines. |
+| `job_list` | Background jobs. |
+| `job_cancel` | Stop a job; output stays readable. |
 | `terminal_open` | Persistent shell or direct process. |
 | `terminal_write` | stdin; `newline: true` submits a line. |
 | `terminal_read` | Long-poll stdout/stderr; pass the returned cursors back. |
-| `terminal_close` | Terminate the session's process tree. |
-| `terminal_list` | Live and exited sessions. |
+| `terminal_close` | Terminate a session or job. |
+| `terminal_list` | Live and exited sessions and jobs. |
 
 Non-zero exits are results, not tool errors. Read exited sessions before
 closing. Shells: `pwsh`/PowerShell/`cmd` on Windows; `$SHELL`, then
 bash/zsh/fish/sh elsewhere. stdout/stderr are pipes, not a PTY: full-screen TUI
 apps need a non-interactive mode.
+
+### Large output, files and jobs
+
+- `format: "text"` returns plain stdout, not JSON. Trailers only for stderr,
+  failure or prompt.
+- `output_file` writes full stdout to the host; read it back with `file_read`.
+- `script` runs a multi-line body verbatim, with no quoting layer.
+- `input_idle_ms` (default 3000) stops a command waiting at a prompt and
+  returns `waiting_for_input` with the prompt.
+- A job id works as a session id: `job_status` gives a tail, `terminal_read`
+  gives full output, `job_cancel` stops the job, `terminal_close` removes it.
+- `file_read` returns 512 KiB per call (max 4 MiB); pass `next_offset` to
+  continue. Binary output is base64.
+
+Sessions and jobs share `--max-sessions`.
 
 ## Security
 

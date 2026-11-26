@@ -17,15 +17,16 @@ import (
 // oldest retained offset. Absolute offsets never rewind for the life of the
 // stream.
 type Stream struct {
-	mu     sync.Mutex
-	buf    []byte
-	head   int
-	size   int
-	limit  int
-	base   int64
-	total  int64
-	eof    bool
-	notify chan struct{}
+	mu        sync.Mutex
+	buf       []byte
+	head      int
+	size      int
+	limit     int
+	base      int64
+	total     int64
+	eof       bool
+	lastWrite time.Time
+	notify    chan struct{}
 }
 
 // ReadResult is one non-blocking or long-polling read.
@@ -64,6 +65,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 	}
 	n := len(p)
 	s.total += int64(n)
+	s.lastWrite = time.Now()
 
 	if n >= s.limit {
 		copy(s.buf, p[n-s.limit:])
@@ -210,6 +212,31 @@ func (s *Stream) byteAtLocked(offset int64) byte {
 func (s *Stream) wakeLocked() {
 	close(s.notify)
 	s.notify = make(chan struct{})
+}
+
+// Tail returns up to max of the most recent bytes still retained. It is a
+// copy and does not move any cursor.
+func (s *Stream) Tail(max int) []byte {
+	if max <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.size
+	if max < n {
+		n = max
+	}
+	if n == 0 {
+		return nil
+	}
+	return s.sliceLocked(int64(s.size-n), n)
+}
+
+// LastWrite is when bytes were last appended, or the zero time before any.
+func (s *Stream) LastWrite() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastWrite
 }
 
 // Total is the absolute offset one past the last byte ever written.

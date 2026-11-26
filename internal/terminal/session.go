@@ -10,11 +10,19 @@ import (
 	"time"
 )
 
+// KindSession and KindJob distinguish persistent terminals from commands
+// started in the background with job_start.
+const (
+	KindSession = "session"
+	KindJob     = "job"
+)
+
 // Session is one live process: a shell or a directly started command. Its
 // stdout and stderr are captured independently so an agent can tell a program's
 // answer apart from its diagnostics.
 type Session struct {
 	ID      string
+	Kind    string
 	Command string
 	Dir     string
 	Shell   string
@@ -47,6 +55,7 @@ type Session struct {
 // SessionInfo is the snapshot returned by terminal_list and terminal_open.
 type SessionInfo struct {
 	ID           string     `json:"session_id"`
+	Kind         string     `json:"kind"`
 	Command      string     `json:"command"`
 	Shell        string     `json:"shell,omitempty"`
 	Dir          string     `json:"cwd"`
@@ -72,9 +81,10 @@ type SessionRead struct {
 	ExitCode  *int       `json:"exit_code"`
 }
 
-func newSession(id string, cmd *exec.Cmd, display, shellKind string, stdout, stderr *Stream) *Session {
+func newSession(id string, cmd *exec.Cmd, display, shellKind, kind string, stdout, stderr *Stream) *Session {
 	s := &Session{
 		ID:      id,
+		Kind:    kind,
 		Command: display,
 		Dir:     cmd.Dir,
 		Shell:   shellKind,
@@ -138,6 +148,7 @@ func (s *Session) Info() SessionInfo {
 
 	info := SessionInfo{
 		ID:           s.ID,
+		Kind:         s.kind(),
 		Command:      s.Command,
 		Shell:        s.Shell,
 		Dir:          s.Dir,
@@ -159,6 +170,92 @@ func (s *Session) Info() SessionInfo {
 		}
 	}
 	return info
+}
+
+// kind reports the session kind, defaulting to "session" for sessions created
+// before Kind was set (and by older tests).
+func (s *Session) kind() string {
+	if s.Kind == "" {
+		return KindSession
+	}
+	return s.Kind
+}
+
+// TailResult is a read-only view of a session's most recent output.
+type TailResult struct {
+	Stdout          string
+	Stderr          string
+	StdoutBytes     int64
+	StderrBytes     int64
+	StdoutTruncated bool
+	StderrTruncated bool
+	WaitingForInput bool
+	Prompt          string
+	IdleMS          int64
+}
+
+// Tail reads the last lines of each stream without moving any cursor. It
+// reports whether the program has been quiet for inputIdle and the last line
+// looks like a prompt; a non-positive inputIdle disables that check.
+func (s *Session) Tail(lines, maxBytes int, inputIdle time.Duration) TailResult {
+	if maxBytes <= 0 {
+		maxBytes = 8 << 10
+	}
+	if lines < 0 {
+		lines = 0
+	}
+	outRaw := s.stdout.Tail(maxBytes)
+	errRaw := s.stderr.Tail(maxBytes)
+	res := TailResult{
+		Stdout:          lastLines(outRaw, lines),
+		Stderr:          lastLines(errRaw, lines),
+		StdoutBytes:     s.stdout.Total(),
+		StderrBytes:     s.stderr.Total(),
+		StdoutTruncated: s.stdout.Total() > int64(len(outRaw)),
+		StderrTruncated: s.stderr.Total() > int64(len(errRaw)),
+	}
+
+	// The prompt can only be on the stream written last: anything printed
+	// after it would mean the program moved on.
+	recent := s.stdout
+	last := s.stdout.LastWrite()
+	if errLast := s.stderr.LastWrite(); errLast.After(last) {
+		recent, last = s.stderr, errLast
+	}
+	switch {
+	case last.IsZero():
+		res.IdleMS = time.Since(s.Started).Milliseconds()
+	default:
+		res.IdleMS = time.Since(last).Milliseconds()
+	}
+	if inputIdle > 0 && !last.IsZero() && s.Running() && time.Since(last) >= inputIdle {
+		if prompt, ok := lastPromptLine(recent.Tail(2048)); ok {
+			res.WaitingForInput = true
+			res.Prompt = prompt
+		}
+	}
+	return res
+}
+
+// Wait blocks until the process exits or the timeout elapses. It returns true
+// when the process has exited. A non-positive timeout only checks.
+func (s *Session) Wait(ctx context.Context, timeout time.Duration) bool {
+	if !s.Running() {
+		return true
+	}
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		return true
+	case <-ctx.Done():
+		return !s.Running()
+	case <-timer.C:
+		return !s.Running()
+	}
 }
 
 // Read consumes stdout and/or stderr independently. The cursors are absolute

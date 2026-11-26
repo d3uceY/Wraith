@@ -52,6 +52,34 @@ func (s Info) SessionArgv() (string, []string) {
 	return s.Path, append([]string(nil), s.SessionArgs...)
 }
 
+// ScriptExt is the file extension for a script body handed to this shell. cmd
+// needs .cmd to treat the file as a batch file; PowerShell needs .ps1.
+func (s Info) ScriptExt() string {
+	switch s.Kind {
+	case KindPwsh, KindPowerShell:
+		return ".ps1"
+	case KindCmd:
+		return ".cmd"
+	case KindFish:
+		return ".fish"
+	default:
+		return ".sh"
+	}
+}
+
+// ScriptArgv returns the executable and arguments that run a script file
+// verbatim, with no quoting layer between the caller and the shell.
+func (s Info) ScriptArgv(path string) (string, []string) {
+	switch s.Kind {
+	case KindPwsh, KindPowerShell:
+		return s.Path, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-File", path}
+	case KindCmd:
+		return s.Path, []string{"/D", "/S", "/C", path}
+	default:
+		return s.Path, []string{path}
+	}
+}
+
 // Detect picks the best shell for this machine: PowerShell (pwsh, then Windows
 // PowerShell), then cmd.exe on Windows; $SHELL, then bash, zsh, fish, sh on
 // Unix-like systems.
